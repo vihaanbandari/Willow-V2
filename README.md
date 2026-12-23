@@ -88,7 +88,7 @@ git clone https://github.com/vihaanbandari/Willow-V2.git
 Enter the project directory:
 
 ```bash
-cd Willow
+cd Willow-V2
 ```
 
 Start Willow:
