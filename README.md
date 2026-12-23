@@ -82,7 +82,7 @@ Before running Willow, make sure you have:
 Clone the repository:
 
 ```bash
-git clone https://github.com/vihaanbandari/willowv2-recoverd-12-21-26
+git clone https://github.com/vihaanbandari/Willow-V2.git  
 ```
 
 Enter the project directory:
