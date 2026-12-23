@@ -16,15 +16,17 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
 WARP_DIR = Path.home() / ".config" / "wgcf-warp"
 WARP_PORT = 40000
 PORT = os.environ.get("PORT", "8080")
 PORT = int(PORT) if PORT.isdigit() and 0 < int(PORT) < 65536 else 8080
 GREEN, RED, BOLD, DIM, END = "\033[32m", "\033[31m", "\033[1m", "\033[2m", "\033[0m"
 
-WGCF = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_{}"
-WIREPROXY = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_{}.tar.gz"
-SHA256 = {'wireproxy_linux_amd64.tar.gz': 'e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c', 'wgcf_2.3.1_linux_amd64': '4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8', 'wireproxy_linux_arm64.tar.gz': '370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6', 'wgcf_2.3.1_linux_arm64': '710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301'}
+WGCF = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_{}_{}{}"
+WIREPROXY = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_{}_{}.tar.gz"
+SHA256 = {'wireproxy_windows_amd64.tar.gz': 'bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f', 'wgcf_2.3.1_windows_amd64.exe': 'e222fd9443d7cb3264d825a3e86967797fc9c938507c5d93e3cc21e4aed11dcc', 'wireproxy_linux_amd64.tar.gz': 'e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c', 'wgcf_2.3.1_linux_amd64': '4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8', 'wireproxy_linux_arm64.tar.gz': '370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6', 'wgcf_2.3.1_linux_arm64': '710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301'}
 
 
 def listening(port):
@@ -34,7 +36,7 @@ def listening(port):
 
 
 def find(name):
-    local = WARP_DIR / name
+    local = WARP_DIR / (name + EXE)
     return str(local) if local.exists() else shutil.which(name)
 
 
@@ -48,14 +50,14 @@ def download(url):
 
 
 def save_binary(name, data):
-    path = WARP_DIR / name
+    path = WARP_DIR / (name + EXE)
     path.write_bytes(data)
     path.chmod(0o755)
 
 
 def install():
     print("Installing packages...")
-    return subprocess.run(["npm", "ci"], cwd=ROOT).returncode == 0
+    return subprocess.run([shutil.which("npm"), "ci"], cwd=ROOT).returncode == 0
 
 
 def setup_warp():
@@ -63,18 +65,19 @@ def setup_warp():
     config = WARP_DIR / "wireproxy.conf"
     if find("wireproxy") and config.exists():
         return
-    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
-    if platform.system() != "Linux" or not arch:
-        print(f"{RED}Automatic WARP setup only works on Linux (x86_64 or arm64).{END}")
+    system = platform.system().lower()
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64"}.get(platform.machine().lower())
+    if not arch or not (system == "linux" or (system == "windows" and arch == "amd64")):
+        print(f"{RED}Automatic WARP setup works on Linux (x86_64 or arm64) and 64-bit Intel/AMD Windows.{END}")
         return
     WARP_DIR.mkdir(parents=True, exist_ok=True)
     if not find("wireproxy"):
-        with tarfile.open(fileobj=io.BytesIO(download(WIREPROXY.format(arch)))) as archive:
-            save_binary("wireproxy", archive.extractfile("wireproxy").read())
+        with tarfile.open(fileobj=io.BytesIO(download(WIREPROXY.format(system, arch)))) as archive:
+            save_binary("wireproxy", archive.extractfile("wireproxy" + EXE).read())
     profile = WARP_DIR / "wgcf-profile.conf"
     if not profile.exists():
         if not find("wgcf"):
-            save_binary("wgcf", download(WGCF.format(arch)))
+            save_binary("wgcf", download(WGCF.format(system, arch, EXE)))
         if not (WARP_DIR / "wgcf-account.toml").exists():
             print("WARP needs a free account. Terms: https://www.cloudflare.com/application/terms/")
             if input("Accept them and create it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
@@ -84,11 +87,13 @@ def setup_warp():
     profile.write_text(re.sub(r"(?m)^MTU.*$", "MTU = 1280", profile.read_text()))
     config.write_text(f"WGConfig = {profile}\n\n[Socks5]\nBindAddress = 127.0.0.1:{WARP_PORT}\n")
     for secret in WARP_DIR.glob("wgcf-*"):
-        secret.chmod(0o700 if secret.name == "wgcf" else 0o600)
+        secret.chmod(0o700 if secret.name == "wgcf" + EXE else 0o600)
     print(f"{GREEN}WARP is set up.{END}")
 
 
 def check_setup():
+    if WINDOWS:
+        os.system("")  # turns on colors in the Windows console
     print("Checking setup...")
     missing = [tool for tool in ("node", "npm", "curl") if not shutil.which(tool)]
     if missing:
@@ -110,7 +115,7 @@ def tunnel_works():
 
 
 def stop_tunnel():
-    subprocess.run(["pkill", "-f", "wireproxy -c"])
+    kill(WARP_PORT, "wireproxy -c")
     for _ in range(10):
         if not listening(WARP_PORT):
             return
@@ -140,7 +145,8 @@ def start_tunnel():
         profile.write_text(re.sub(r"(?m)^Endpoint.*$", f"Endpoint = {endpoint}", original))
         with open(WARP_DIR / "wireproxy.log", "w") as log:
             subprocess.Popen([binary, "-c", "wireproxy.conf"], cwd=WARP_DIR,
-                             stdout=log, stderr=log, start_new_session=True)
+                             stdout=log, stderr=log, start_new_session=True,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
         for _ in range(10):
             time.sleep(0.5)
             if listening(WARP_PORT):
@@ -177,8 +183,20 @@ def make_public():
           f"Port Visibility > Public.{END}\n")
 
 
+def kill(port, pattern):
+    """Stops Willow's process. Windows has no pkill, so find it by its port."""
+    if not WINDOWS:
+        subprocess.run(["pkill", "-f", pattern])
+        return
+    program = "node" if "node" in pattern else "wireproxy"
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    f"Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | "
+                    "ForEach-Object { Get-Process -Id $_.OwningProcess } | "
+                    f"Where-Object ProcessName -eq '{program}' | Stop-Process -Force"])
+
+
 def stop_server():
-    subprocess.run(["pkill", "-f", "node server.js"])
+    kill(PORT, "node server.js")
     for _ in range(10):
         if not listening(PORT):
             return True
@@ -242,7 +260,7 @@ def status():
 
 def stop_all():
     stop_server()
-    subprocess.run(["pkill", "-f", "wireproxy -c"])
+    kill(WARP_PORT, "wireproxy -c")
     print("Stopped Willow and the WARP tunnel.")
 
 
