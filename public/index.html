@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0b1020">
+    <meta name="description" content="Willow is a fast, simple web proxy dashboard.">
+    <title>Willow — Browse freely</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/stream-transfer-compat.js"></script>
+    <script src="/uv/uv.bundle.js"></script>
+    <script src="/uv/uv.config.js"></script>
+    <script src="/scramjet/scramjet.js"></script>
+    <script src="/scramjet/controller/controller.api.js"></script>
+    <script src="/scramjet/utils/scramjet-utils.js"></script>
+    <script src="/scramjet/libcurl/index.js"></script>
+    <script src="/baremux/index.js"></script>
+    <script>
+        function registerProxyWorker(scriptUrl, options, label) {
+            return navigator.serviceWorker.register(scriptUrl, options).then((registration) => {
+                console.info(`[Willow proxy] ${label} service worker registered`, registration.scope);
+                const expectedScriptUrl = new URL(scriptUrl, location.href).href;
+                if (registration.active?.scriptURL === expectedScriptUrl) return registration;
+
+                let worker = registration.installing || registration.waiting;
+                if (!worker && registration.active?.scriptURL !== expectedScriptUrl) {
+                    return registration.update().then(() => {
+                        worker = registration.installing || registration.waiting;
+                        if (!worker && registration.active?.scriptURL === expectedScriptUrl) {
+                            return registration;
+                        }
+                        if (!worker) {
+                            throw new Error(`${label} service worker update did not install the requested script.`);
+                        }
+                        return waitForWorkerActivation(registration, worker, label, expectedScriptUrl);
+                    });
+                }
+                if (!worker) {
+                    throw new Error(`${label} service worker registration has no active or installing worker.`);
+                }
+
+                return waitForWorkerActivation(registration, worker, label, expectedScriptUrl);
+            });
+        }
+
+        function waitForWorkerActivation(registration, worker, label, expectedScriptUrl) {
+            if (worker.state === "activated" && registration.active?.scriptURL === expectedScriptUrl) {
+                return Promise.resolve(registration);
+            }
+            return new Promise((resolve, reject) => {
+                const onStateChange = () => {
+                    console.info(`[Willow proxy] ${label} service worker state: ${worker.state}`);
+                    if (worker.state === "activated") {
+                        worker.removeEventListener("statechange", onStateChange);
+                        if (registration.active?.scriptURL !== expectedScriptUrl) {
+                            reject(new Error(`${label} activated an unexpected service worker script.`));
+                            return;
+                        }
+                        resolve(registration);
+                    } else if (worker.state === "redundant") {
+                        worker.removeEventListener("statechange", onStateChange);
+                        reject(new Error(`${label} service worker installation failed.`));
+                    }
+                };
+                worker.addEventListener("statechange", onStateChange);
+                onStateChange();
+            });
+        }
+
+        function ensureScramjetControlsPage(registration) {
+            const isControlledByScramjet = () => {
+                const controller = navigator.serviceWorker.controller;
+                return Boolean(
+                    registration.active
+                    && controller
+                    && controller.scriptURL === registration.active.scriptURL
+                );
+            };
+            if (isControlledByScramjet()) return Promise.resolve(registration);
+
+            let reloadedForControl = false;
+            try {
+                reloadedForControl = sessionStorage.getItem("willow.scramjet.controlReload") === "1";
+                sessionStorage.removeItem("willow.scramjet.controlReload");
+            } catch (error) {
+                console.warn("[Willow proxy] Could not read the service worker recovery state.", error);
+            }
+
+            return new Promise((resolve, reject) => {
+                let timer;
+                const cleanup = () => {
+                    navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+                    window.clearTimeout(timer);
+                };
+                const onControllerChange = () => {
+                    if (!isControlledByScramjet()) return;
+                    cleanup();
+                    console.info("[Willow proxy] Scramjet service worker controls this page.");
+                    resolve(registration);
+                };
+
+                navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+                onControllerChange();
+                if (isControlledByScramjet()) return;
+
+                timer = window.setTimeout(() => {
+                    cleanup();
+                    if (!reloadedForControl) {
+                        try {
+                            sessionStorage.setItem("willow.scramjet.controlReload", "1");
+                            console.warn("[Willow proxy] Reloading once so the active Scramjet service worker can control this page.");
+                            window.location.reload();
+                            return;
+                        } catch (error) {
+                            console.error("[Willow proxy] Could not recover service worker control.", error);
+                            reject(error);
+                            return;
+                        }
+                    }
+                    reject(new Error("The active Scramjet service worker is not controlling this page."));
+                }, 5000);
+            });
+        }
+
+        if ("serviceWorker" in navigator) {
+            window.uvServiceWorkerReady = registerProxyWorker("/uv/sw.js", undefined, "Ultraviolet");
+            window.scramjetServiceWorkerReady = registerProxyWorker(
+                "/scramjet-sw.js?v=willow-4",
+                { scope: "/" },
+                "Scramjet"
+            ).then(ensureScramjetControlsPage);
+            window.uvServiceWorkerReady.catch((error) => {
+                console.error("[Willow proxy] Ultraviolet service worker registration failed", error);
+            });
+            window.scramjetServiceWorkerReady.catch((error) => {
+                console.error("[Willow proxy] Scramjet service worker registration failed", error);
+            });
+        } else {
+            const error = new Error("This browser does not support service workers.");
+            window.uvServiceWorkerReady = Promise.reject(error);
+            window.scramjetServiceWorkerReady = Promise.reject(error);
+            window.uvServiceWorkerReady.catch((reason) => {
+                console.error("[Willow proxy] Ultraviolet service worker is unavailable", reason);
+            });
+            window.scramjetServiceWorkerReady.catch((reason) => {
+                console.error("[Willow proxy] Scramjet service worker is unavailable", reason);
+            });
+        }
+    </script>
+</head>
+<body>
+    <div class="app-shell">
+        <header class="topbar">
+            <a class="brand" href="/" aria-label="Willow home">
+                <span class="brand-mark" aria-hidden="true">w</span>
+                <span class="brand-name">willow</span>
+                <span class="brand-tag">WEB PROXY</span>
+            </a>
+
+            <div class="topbar-actions">
+                <div class="connection-status" id="connectionStatus" data-state="starting" role="status" aria-live="polite">
+                    <span class="status-dot" aria-hidden="true"></span>
+                    <span id="connectionLabel">Starting proxy</span>
+                </div>
+                <label class="transport-control" for="proxyEngineSelect">
+                    <span class="sr-only">Proxy engine</span>
+                    <select id="proxyEngineSelect" aria-label="Proxy engine">
+                        <option value="scramjet">Scramjet</option>
+                        <option value="ultraviolet">Ultraviolet</option>
+                    </select>
+                </label>
+                <label class="transport-control" for="transportSelect">
+                    <span class="sr-only">Ultraviolet transport</span>
+                    <select id="transportSelect" aria-label="Ultraviolet transport">
+                        <option value="epoxy">Epoxy (Wisp)</option>
+                    </select>
+                </label>
+                <label class="transport-control scramjet-transport-control" for="scramjetTransportSelect" hidden>
+                    <span class="sr-only">Scramjet transport</span>
+                    <select id="scramjetTransportSelect" aria-label="Scramjet transport" disabled>
+                        <option value="libcurl">Libcurl</option>
+                    </select>
+                </label>
+                <button class="developer-mode-toggle" id="developerModeToggle" type="button" aria-pressed="false">
+                    Developer Mode
+                </button>
+                <button class="icon-button theme-button" id="themeButton" type="button" aria-label="Switch color theme" title="Switch color theme">
+                    <span id="themeIcon" aria-hidden="true">☀</span>
+                </button>
+            </div>
+        </header>
+
+        <main class="dashboard" id="dashboard">
+            <section class="hero-panel" aria-labelledby="heroTitle">
+                <div class="hero-copy">
+                    <div class="eyebrow"><span class="eyebrow-line"></span> A calmer way to browse</div>
+                    <h1 id="heroTitle">The web,<br><span>without the noise.</span></h1>
+                    <p class="hero-description">Search for something or paste a link. Willow will take you there in a clean, focused space.</p>
+
+                    <form class="search-form" id="searchForm" role="search">
+                        <label class="sr-only" for="urlInput">Search the web or enter a URL</label>
+                        <span class="search-icon" aria-hidden="true">⌕</span>
+                        <input id="urlInput" type="text" placeholder="Search or enter a website…" autocomplete="url" spellcheck="false">
+                        <select id="searchEngine" aria-label="Search engine">
+                            <option value="bing">Bing</option>
+                            <option value="google">Google</option>
+                            <option value="duckduckgo" selected>DuckDuckGo</option>
+                        </select>
+                        <button class="search-submit" id="searchButton" type="submit" disabled>
+                            <span>Go</span><span aria-hidden="true">↗</span>
+                        </button>
+                    </form>
+                    <div class="search-meta">
+                        <span id="searchMessage" class="search-message" role="status" aria-live="polite">Connecting to Willow…</span>
+                        <span class="shortcut-hint"><kbd>/</kbd> or <kbd>Ctrl K</kbd> to search</span>
+                    </div>
+
+                    <div class="quick-chips" aria-label="Popular destinations">
+                        <span class="quick-label">Try</span>
+                        <button type="button" data-launch="https://www.youtube.com">YouTube</button>
+                        <button type="button" data-launch="https://www.wikipedia.org">Wikipedia</button>
+                        <button type="button" data-launch="https://www.reddit.com">Reddit</button>
+                    </div>
+                    <button class="resume-chip" id="resumeLast" type="button" hidden>
+                        <span aria-hidden="true">↗</span> Resume your last site
+                    </button>
+                </div>
+                <div class="hero-art" aria-hidden="true">
+                    <div class="orbit orbit-one"></div>
+                    <div class="orbit orbit-two"></div>
+                    <div class="hero-glow"></div>
+                    <div class="hero-symbol">w</div>
+                    <div class="hero-spark spark-one"></div>
+                    <div class="hero-spark spark-two"></div>
+                </div>
+            </section>
+
+            <section class="section-block" aria-labelledby="launchTitle">
+                <div class="section-heading">
+                    <div>
+                        <p class="section-kicker">ONE-CLICK ACCESS</p>
+                        <h2 id="launchTitle">Pick up where you want to go</h2>
+                    </div>
+                </div>
+                <div class="site-grid">
+                    <button class="site-card site-youtube" type="button" data-launch="https://www.youtube.com">
+                        <span class="site-icon" aria-hidden="true">▶</span>
+                        <span class="site-card-copy"><strong>YouTube</strong><small>Videos &amp; creators</small></span>
+                        <span class="site-arrow" aria-hidden="true">↗</span>
+                    </button>
+                    <button class="site-card site-google" type="button" data-launch="https://www.google.com">
+                        <span class="site-icon" aria-hidden="true">G</span>
+                        <span class="site-card-copy"><strong>Google</strong><small>Find anything</small></span>
+                        <span class="site-arrow" aria-hidden="true">↗</span>
+                    </button>
+                    <button class="site-card site-wiki" type="button" data-launch="https://www.wikipedia.org">
+                        <span class="site-icon" aria-hidden="true">W</span>
+                        <span class="site-card-copy"><strong>Wikipedia</strong><small>Explore knowledge</small></span>
+                        <span class="site-arrow" aria-hidden="true">↗</span>
+                    </button>
+                    <button class="site-card site-reddit" type="button" data-launch="https://www.reddit.com">
+                        <span class="site-icon" aria-hidden="true">●</span>
+                        <span class="site-card-copy"><strong>Reddit</strong><small>Communities &amp; ideas</small></span>
+                        <span class="site-arrow" aria-hidden="true">↗</span>
+                    </button>
+                </div>
+            </section>
+
+            <section class="library-grid" aria-label="Your saved places">
+                <div class="library-panel">
+                    <div class="panel-heading">
+                        <div class="panel-title">
+                            <span class="panel-icon favorite-icon" aria-hidden="true">★</span>
+                            <div><h2>Favorites</h2><p>Your go-to sites, saved here</p></div>
+                        </div>
+                        <span class="count-badge" id="favoriteCount">0</span>
+                    </div>
+                    <ul class="saved-list" id="favoritesList"></ul>
+                    <div class="empty-state" id="favoritesEmpty">
+                        <span aria-hidden="true">☆</span>
+                        <p>No favorites yet. Save a site from the proxy toolbar.</p>
+                    </div>
+                </div>
+                <div class="library-panel">
+                    <div class="panel-heading">
+                        <div class="panel-title">
+                            <span class="panel-icon recent-icon" aria-hidden="true">◷</span>
+                            <div><h2>Recently visited</h2><p>Quickly return to your last stops</p></div>
+                        </div>
+                        <button class="text-button" id="clearHistory" type="button">Clear</button>
+                    </div>
+                    <ul class="saved-list" id="recentList"></ul>
+                    <div class="empty-state" id="historyEmpty">
+                        <span aria-hidden="true">◷</span>
+                        <p>Your recent sites will show up here.</p>
+                    </div>
+                </div>
+            </section>
+
+            <footer class="dashboard-footer">
+                <span><span class="footer-dot"></span> Your browsing shortcuts stay on this device.</span>
+                <span>Tip: press <kbd>Esc</kbd> to return to Willow</span>
+            </footer>
+        </main>
+    </div>
+
+    <main class="proxy-view" id="proxyView" hidden aria-label="Proxied website">
+        <header class="proxy-toolbar">
+            <div class="toolbar-group toolbar-navigation">
+                <button class="toolbar-button toolbar-home" type="button" data-action="home" aria-label="Back to Willow" title="Back to Willow"><span aria-hidden="true">⌂</span></button>
+                <span class="toolbar-divider" aria-hidden="true"></span>
+                <button class="toolbar-button" type="button" data-action="back" aria-label="Go back" title="Back"><span aria-hidden="true">←</span></button>
+                <button class="toolbar-button" type="button" data-action="forward" aria-label="Go forward" title="Forward"><span aria-hidden="true">→</span></button>
+                <button class="toolbar-button" type="button" data-action="reload" aria-label="Reload page" title="Reload"><span aria-hidden="true">↻</span></button>
+            </div>
+
+            <form class="proxy-location" id="addressForm" role="search">
+                <div class="location-status" aria-hidden="true">●</div>
+                <div class="location-copy">
+                    <strong id="proxyTitle">Connecting…</strong>
+                    <label class="sr-only" for="proxyAddress">Search or enter a website address</label>
+                    <input id="proxyAddress" type="text" inputmode="url" autocomplete="url" spellcheck="false" aria-label="Search or enter a website address">
+                </div>
+                <button class="address-submit" type="submit" aria-label="Go to address" title="Go to address">↵</button>
+            </form>
+
+            <div class="toolbar-group toolbar-actions">
+                <label class="proxy-transport proxy-engine-control">
+                    <span class="sr-only">Proxy engine</span>
+                    <select id="proxyEngineSelectToolbar" aria-label="Proxy engine">
+                        <option value="scramjet">Scramjet</option>
+                        <option value="ultraviolet">Ultraviolet</option>
+                    </select>
+                </label>
+                <label class="proxy-transport" for="proxyTransportSelect">
+                    <span class="sr-only">Ultraviolet transport</span>
+                    <select id="proxyTransportSelect" aria-label="Ultraviolet transport">
+                        <option value="epoxy">Epoxy (Wisp)</option>
+                    </select>
+                </label>
+                <label class="proxy-transport scramjet-transport-control" for="scramjetTransportSelectToolbar" hidden>
+                    <span class="sr-only">Scramjet transport</span>
+                    <select id="scramjetTransportSelectToolbar" aria-label="Scramjet transport" disabled>
+                        <option value="libcurl">Libcurl</option>
+                    </select>
+                </label>
+                <button class="toolbar-button" id="developerModeToolbar" type="button" aria-label="Toggle Developer Mode" aria-pressed="false" title="Toggle Developer Mode">
+                    <span aria-hidden="true">&lt;/&gt;</span>
+                </button>
+                <button class="toolbar-button" type="button" data-action="bookmark" aria-label="Save favorite" title="Save favorite"><span aria-hidden="true">☆</span></button>
+                <button class="toolbar-button" type="button" data-action="copy" aria-label="Copy website address" title="Copy address"><span aria-hidden="true">▢</span></button>
+                <button class="toolbar-button" type="button" data-action="new-tab" aria-label="Open in new tab" title="Open in new tab"><span aria-hidden="true">↗</span></button>
+                <button class="toolbar-button" type="button" data-action="fullscreen" aria-label="Toggle fullscreen" title="Fullscreen"><span aria-hidden="true">⛶</span></button>
+                <button class="toolbar-button toolbar-close" type="button" data-action="home" aria-label="Close website" title="Close"><span aria-hidden="true">×</span></button>
+            </div>
+        </header>
+        <div class="loading-track" id="loadingTrack" hidden><span></span></div>
+        <div class="frame-status" id="frameStatus" role="status" aria-live="polite">Loading site…</div>
+        <div class="frame-error" id="frameError" hidden>
+            <span class="error-mark" aria-hidden="true">!</span>
+            <div><strong>That page didn’t load.</strong><p id="frameErrorMessage">Check the address and try again.</p></div>
+            <button type="button" data-action="reload">Try again</button>
+        </div>
+        <iframe id="proxyFrame" title="Proxied website" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"></iframe>
+    </main>
+
+    <section class="developer-console" id="developerConsole" data-collapsed="false" hidden aria-label="Developer console">
+        <header class="developer-console-header">
+            <strong>Developer Console</strong>
+            <div class="developer-console-controls">
+                <div class="developer-console-filters" role="group" aria-label="Filter console logs">
+                    <button type="button" data-console-filter="all" aria-pressed="true">All</button>
+                    <button type="button" data-console-filter="errors" aria-pressed="false">Errors</button>
+                    <button type="button" data-console-filter="warnings" aria-pressed="false">Warnings</button>
+                    <button type="button" data-console-filter="network" aria-pressed="false">Network</button>
+                </div>
+                <button type="button" id="copyConsoleLogs">Copy All Logs</button>
+                <button type="button" id="clearConsoleLogs">Clear Console</button>
+                <button type="button" id="collapseDeveloperConsole" aria-expanded="true">Collapse</button>
+            </div>
+        </header>
+        <ol class="developer-console-output" id="developerConsoleOutput" role="log" aria-live="off"></ol>
+    </section>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <script src="/willow-tools.js"></script>
+    <script src="/app.js"></script>
+    <script src="/willow-fixes.js"></script>
+    <script src="/willow-christmas.js"></script>
+</body>
+</html>
